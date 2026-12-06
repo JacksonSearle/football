@@ -102,6 +102,21 @@ export async function loadSeason() {
   });
 }
 
+/**
+ * Refetch one week straight from ESPN (skipping the cache) and merge it into the season.
+ * Used to follow games live.
+ */
+export async function refreshWeek(season, week) {
+  const board = await getJSON(`${SITE}/scoreboard?groups=80&seasontype=2&week=${week}&dates=${season.year}&limit=300&_=${Date.now()}`);
+  const fresh = new Map(board.events.map((e) => [e.id, slimEvent(e, week)]));
+  const games = season.games.map((g) => fresh.get(g.id) ?? g);
+  for (const [id, g] of fresh) if (!season.games.some((x) => x.id === id)) games.push(g);
+  games.sort((a, b) => a.date.localeCompare(b.date));
+  const next = { ...season, games };
+  cacheSet('season', next);
+  return next;
+}
+
 /** FBS teams with their conference. Divisions (Sun Belt) are folded into the conference. */
 export async function loadTeams() {
   return cached('teams', async () => {

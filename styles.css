@@ -1015,3 +1015,42 @@ button.team:hover .tname {
   margin-left: auto;
   color: var(--accent);
 }
+
+/* ---------- live projected rankings ---------- */
+.live-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px !important;
+  font-weight: 600;
+}
+
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bad);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.live-tag {
+  display: block;
+  margin: 2px 0 0 28px;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--bad);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-dot {
+    animation: none;
+  }
+}

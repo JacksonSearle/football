@@ -14,10 +14,15 @@ const handlers = {
   // Playoff / title odds for one team after it wins each of its next games in turn.
   winPath({ team, gameIds, sims, seed }) {
     const forced = [];
+    const forcedTitle = new Map();
     return gameIds.map((id) => {
-      const i = model.remIndex.get(id);
-      forced.push([i, model.remaining[i].h === team ? 1 : 0]);
-      const r = model.simulate({ sims, seed, forced });
+      if (model.remIndex.has(id)) {
+        const i = model.remIndex.get(id);
+        forced.push([i, model.remaining[i].h === team ? 1 : 0]);
+      } else {
+        forcedTitle.set(model.titleIndex.get(id).ccg, team);
+      }
+      const r = model.simulate({ sims, seed, forced, forcedTitle });
       return { id, playoff: r.playoff[team] / sims, title: r.title[team] / sims, bye: r.bye[team] / sims };
     });
   },

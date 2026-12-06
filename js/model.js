@@ -42,13 +42,27 @@ export function buildModel({ teams, confs }, season) {
   const idx = new Map(teams.map((t, i) => [t.id, i]));
   const ix = (id) => (idx.has(id) ? idx.get(id) : FCS);
 
+  const confIds = confs.map((c) => c.id).filter((c) => c !== INDEPENDENTS);
+  const confIndex = new Map(confIds.map((c, i) => [c, i]));
+  const teamConf = Int16Array.from(teams, (t) => (confIndex.has(t.conf) ? confIndex.get(t.conf) : -1));
+
+  // A conference title game is a game ESPN labels "... Championship" between two
+  // members of the same conference. g.ccg holds that conference's index, else -1.
+  const titleConf = (g) =>
+    /championship/i.test(g.note) && g.h !== FCS && g.a !== FCS && teamConf[g.h] >= 0 && teamConf[g.h] === teamConf[g.a] ? teamConf[g.h] : -1;
   const games = season.games
-    .filter((g) => !g.off && !/championship/i.test(g.note))
+    .filter((g) => !g.off)
     .map((g) => ({ ...g, h: ix(g.home.id), a: ix(g.away.id) }))
-    .filter((g) => g.h !== FCS || g.a !== FCS);
+    .filter((g) => g.h !== FCS || g.a !== FCS)
+    .map((g) => ({ ...g, ccg: titleConf(g) }))
+    // Title games with no teams yet ("TBD") carry nothing to show or simulate.
+    .filter((g) => g.ccg >= 0 || !/championship/i.test(g.note));
 
   const played = games.filter((g) => g.done);
-  const remaining = games.filter((g) => !g.done);
+  const upcoming = games.filter((g) => !g.done);
+  // Regular-season games still to play. Title games that are already set are simulated separately.
+  const remaining = upcoming.filter((g) => g.ccg < 0);
+  const titleGames = upcoming.filter((g) => g.ccg >= 0);
 
   // --- Offense / defense ratings (ridge-regularised, alternating least squares) ---
   const off = new Float64Array(n + 1);
@@ -100,10 +114,6 @@ export function buildModel({ teams, confs }, season) {
   const bench = sorted[Math.min(FIELD - 1, n - 1)] ?? 0;
   const benchWin = (opp, site) => winProb(bench - rating[opp] + site * HFA);
 
-  const confOf = teams.map((t) => t.conf);
-  const confIds = confs.map((c) => c.id).filter((c) => c !== INDEPENDENTS);
-  const confIndex = new Map(confIds.map((c, i) => [c, i]));
-  const teamConf = Int16Array.from(confOf, (c) => (confIndex.has(c) ? confIndex.get(c) : -1));
   const isP4 = confIds.map((c) => POWER4.has(c));
   const nd = idx.has(NOTRE_DAME) ? idx.get(NOTRE_DAME) : -1;
 
@@ -127,10 +137,25 @@ export function buildModel({ teams, confs }, season) {
       if (conf) s.cl[loser]++;
     }
   }
+  // Title game result: counts as a win and a loss, but the committee goes easy on the loser
+  // and it doesn't change the conference standings.
+  function titleCredit(s, w, l) {
+    s.resume[w] += 1 - benchWin(l, 0);
+    s.resume[l] -= benchWin(w, 0) * CCG_LOSS_WEIGHT;
+    s.wins[w]++;
+    s.losses[l]++;
+  }
+  const decidedChamp = new Int16Array(confIds.length).fill(-1);
   for (const g of played) {
     const homeWon = g.hs > g.as;
-    credit(base, homeWon ? g.h : g.a, homeWon ? g.a : g.h, homeWon, g.neutral, g.conf);
+    if (g.ccg >= 0) {
+      titleCredit(base, homeWon ? g.h : g.a, homeWon ? g.a : g.h);
+      decidedChamp[g.ccg] = homeWon ? g.h : g.a;
+    } else {
+      credit(base, homeWon ? g.h : g.a, homeWon ? g.a : g.h, homeWon, g.neutral, g.conf);
+    }
   }
+  const scheduledTitle = new Map(titleGames.map((g) => [g.ccg, g]));
 
   // Flat arrays for the hot loop.
   const R = remaining.length;
@@ -139,12 +164,14 @@ export function buildModel({ teams, confs }, season) {
   const rEdge = Float64Array.from(remaining, (g) => (g.neutral ? 0 : HFA));
   const rConf = Uint8Array.from(remaining, (g) => (g.conf ? 1 : 0));
   const remIndex = new Map(remaining.map((g, i) => [g.id, i]));
+  const titleIndex = new Map(titleGames.map((g) => [g.id, g]));
 
   /**
    * Simulate the rest of the season `sims` times.
-   * `forced` maps remaining-game index -> 1 (home wins) or 0 (away wins).
+   * `forced` maps remaining-game index -> 1 (home wins) or 0 (away wins);
+   * `forcedTitle` maps conference index -> the team that wins its title game.
    */
-  function simulate({ sims = 10000, seed = 1, forced = null } = {}) {
+  function simulate({ sims = 10000, seed = 1, forced = null, forcedTitle = null } = {}) {
     const rand = mulberry32(seed);
     const out = {
       sims,
@@ -213,20 +240,25 @@ export function buildModel({ teams, confs }, season) {
         }
       }
       for (let c = 0; c < confIds.length; c++) {
-        const x = best[c];
-        const y = second[c];
-        if (x < 0) continue;
-        if (y < 0) {
-          champ[c] = x;
+        champ[c] = -1;
+        if (decidedChamp[c] >= 0) {
+          champ[c] = decidedChamp[c]; // already played, and already in the base résumé
         } else {
-          const xWon = beats(x, y, 0);
-          const w = xWon ? x : y;
-          const l = xWon ? y : x;
-          champ[c] = w;
-          s.resume[w] += 1 - benchWin(l, 0);
-          s.resume[l] -= benchWin(w, 0) * CCG_LOSS_WEIGHT;
-          s.wins[w]++;
-          s.losses[l]++;
+          // Use the real matchup once it's set; otherwise the top two in the standings.
+          const set = scheduledTitle.get(c);
+          const x = set ? set.h : best[c];
+          const y = set ? set.a : second[c];
+          if (x < 0) continue;
+          if (y < 0) {
+            champ[c] = x;
+          } else {
+            let xWon = beats(x, y, set && !set.neutral ? HFA : 0);
+            const f = forcedTitle?.get(c);
+            if (f !== undefined) xWon = f === x;
+            const w = xWon ? x : y;
+            titleCredit(s, w, xWon ? y : x);
+            champ[c] = w;
+          }
         }
         out.confTitle[champ[c]]++;
       }
@@ -360,8 +392,10 @@ export function buildModel({ teams, confs }, season) {
     ix,
     games,
     played,
+    upcoming,
     remaining,
     remIndex,
+    titleIndex,
     rating,
     off,
     def,

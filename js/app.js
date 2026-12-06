@@ -1,9 +1,10 @@
-import { loadSeason, loadTeams, loadRankings, loadPlayers, clearCache } from './api.js';
+import { loadSeason, loadTeams, loadRankings, loadPlayers, clearCache, refreshWeek } from './api.js';
 import { buildModel } from './model.js';
 
 const BASE_SIMS = 20000;
 const PATH_SIMS = 5000;
 const SEED = 7;
+const LIVE_POLL_MS = 2 * 60 * 1000; // how often to recheck scores while games are on
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -22,6 +23,8 @@ const state = {
   selected: localStorage.getItem('cfb:selected') || null,
   paths: new Map(), // team id -> odds after each successive win
   players: new Map(),
+  gen: 0, // bumps every time the model is rebuilt
+  live: { checked: 0, busy: false },
   playerTab: 'passing',
 };
 
@@ -93,11 +96,8 @@ async function boot() {
     for (const t of teamData.teams) state.meta.set(t.id, { ...state.meta.get(t.id), ...t });
     for (const r of polls[0]?.ranks || []) state.rank.set(r.id, r.rank);
 
-    state.model = buildModel(teamData, season);
     $('status').textContent = `Simulating the rest of the season ${BASE_SIMS.toLocaleString()} times…`;
-    await ask('init', { teamData, season });
-    state.sim = await ask('simulate', { sims: BASE_SIMS, seed: SEED });
-    state.bracket = state.model.projectBracket(state.sim);
+    await recompute();
 
     if (state.selected && !state.model.idx.has(state.selected)) state.selected = null;
     state.favorites = state.favorites.filter((id) => state.model.idx.has(id));
@@ -107,6 +107,9 @@ async function boot() {
     $('app').hidden = false;
     renderAll();
     if (!state.selected && !state.favorites.length) openPicker();
+    liveTick();
+    setInterval(liveTick, 30 * 1000);
+    document.addEventListener('visibilitychange', liveTick);
   } catch (err) {
     console.error(err);
     $('status').innerHTML = `Couldn't load the season data. <button class="btn" id="retry" type="button">Try again</button><br /><small>${esc(err.message)}</small>`;
@@ -114,8 +117,52 @@ async function boot() {
   }
 }
 
+/** Rebuild ratings and rerun the simulations from the current game list. */
+async function recompute() {
+  state.model = buildModel(state.teamData, state.season);
+  await ask('init', { teamData: state.teamData, season: state.season });
+  state.sim = await ask('simulate', { sims: BASE_SIMS, seed: SEED });
+  state.bracket = state.model.projectBracket(state.sim);
+  state.paths.clear();
+  state.gen++;
+}
+
+// ---------- live updates ----------
+// Games that have kicked off (or are about to) but aren't final yet in our copy of the data.
+function activeGames() {
+  const now = Date.now();
+  return state.season.games.filter((g) => !g.done && !g.off && Date.parse(g.date) <= now + 15 * 60 * 1000 && Date.parse(g.date) > now - 8 * 3600 * 1000);
+}
+
+async function liveTick() {
+  if (document.hidden || state.live.busy) return;
+  const active = activeGames();
+  if (!active.length || Date.now() - state.live.checked < LIVE_POLL_MS) return;
+  state.live.busy = true;
+  try {
+    const before = new Map(state.season.games.map((g) => [g.id, g]));
+    for (const week of new Set(active.map((g) => g.week))) state.season = await refreshWeek(state.season, week);
+    state.live.checked = Date.now();
+    const finished = state.season.games.filter((g) => g.done && !before.get(g.id)?.done);
+    if (finished.length) {
+      renderProjected('Updating with new results…');
+      await recompute();
+      renderAll();
+    } else {
+      renderProjected();
+      if (state.selected) renderSchedule();
+    }
+  } catch (err) {
+    console.warn('Live update failed; will retry', err);
+    state.live.checked = Date.now();
+  } finally {
+    state.live.busy = false;
+  }
+}
+
 function renderAll() {
   renderFavs();
+  renderProjected();
   renderTeam();
   renderBracket();
   renderRankings();
@@ -223,9 +270,11 @@ function ensurePath(id) {
   if (state.paths.has(id)) return;
   const { model } = state;
   const i = model.idx.get(id);
-  const gameIds = model.remaining.filter((g) => g.h === i || g.a === i).map((g) => g.id);
+  const gameIds = model.upcoming.filter((g) => g.h === i || g.a === i).map((g) => g.id);
   state.paths.set(id, null);
+  const gen = state.gen;
   ask('winPath', { team: i, gameIds, sims: PATH_SIMS, seed: SEED }).then((rows) => {
+    if (gen !== state.gen) return; // the season changed while this was running
     // Winning can't hurt, so iron out any simulation noise that says otherwise.
     let playoff = state.sim.playoff[i] / state.sim.sims;
     let title = state.sim.title[i] / state.sim.sims;
@@ -279,7 +328,7 @@ function renderSchedule() {
     }
     return `<tr><td>${date}<span class="d2">${g.live ? 'Live now' : fmtTime(g)}${g.tv ? ` · ${esc(g.tv)}` : ''}</span></td>
       <td>${oppCell}</td>
-      <td><span class="res proj">${us > them ? 'W' : 'L'}</span> ${us}–${them}<span class="d2">Predicted</span></td>
+      <td><span class="res proj">${us > them ? 'W' : 'L'}</span> ${us}–${them}<span class="d2">${g.live ? `Predicted · now ${home ? g.hs : g.as}–${home ? g.as : g.hs}` : 'Predicted'}</span></td>
       <td><span class="chip ${tone}">${whole(win)}</span></td>
       <td>${after}</td></tr>`;
   });
@@ -297,10 +346,10 @@ function renderSchedule() {
 function watchList(i) {
   const { model } = state;
   const items = new Map();
-  for (const mine of model.remaining.filter((g) => g.h === i || g.a === i)) {
+  for (const mine of model.upcoming.filter((g) => g.h === i || g.a === i)) {
     const o = mine.h === i ? mine.a : mine.h;
     if (o === model.FCS) continue;
-    for (const g of model.remaining) {
+    for (const g of model.upcoming) {
       if ((g.h !== o && g.a !== o) || g.h === i || g.a === i || g.date >= mine.date) continue;
       if (!items.has(g.id)) items.set(g.id, { g, cheer: [] });
       items.get(g.id).cheer.push({ o, meet: mine });
@@ -392,6 +441,42 @@ function renderBracket() {
 }
 
 // ---------- top 25 ----------
+/** Our committee-style ranking from every final score so far, compared with the latest CFP ranking. */
+function renderProjected(note = '') {
+  const { model, sim, polls } = state;
+  const cfp = polls.find((p) => /playoff|cfp/i.test(p.name));
+  const official = new Map((cfp || polls[0])?.ranks.map((r) => [r.id, r.rank]) || []);
+  const live = new Map();
+  for (const g of state.season.games) if (g.live) (live.set(g.home.id, g), live.set(g.away.id, g));
+  const rows = model.currentOrder().slice(0, 25).map((i, k) => {
+    const t = model.teams[i];
+    const was = official.get(t.id);
+    const rank = k + 1;
+    const move = !was ? '<span class="mv new">new</span>' : was > rank ? `<span class="mv up">▲${was - rank}</span>` : was < rank ? `<span class="mv down">▼${rank - was}</span>` : '<span class="mv">–</span>';
+    const g = live.get(t.id);
+    const liveTag = g ? `<span class="live-tag">LIVE ${g.away.abbr} ${g.as}–${g.hs} ${g.home.abbr}</span>` : '';
+    return `<tr class="${t.id === state.selected ? 'mine' : ''}"><td class="num">${rank}</td><td>${move}</td>
+      <td><button type="button" class="team" data-team="${esc(t.id)}">${logo(t.id)}<span class="tname">${esc(t.name)}</span></button>${liveTag}</td>
+      <td class="num">${model.base.wins[i]}-${model.base.losses[i]}</td><td class="num">${whole(sim.playoff[i] / sim.sims)}</td></tr>`;
+  });
+  const inProgress = state.season.games.filter((g) => g.live).length;
+  const checked = state.live.checked ? new Date(state.live.checked).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : '';
+  const status = note
+    ? note
+    : inProgress
+      ? `<span class="live-dot"></span>${inProgress} game${inProgress === 1 ? '' : 's'} in progress${checked ? ` · checked ${checked}` : ''}`
+      : activeGames().length
+        ? 'Games starting soon · checks every 2 minutes'
+        : `No games on right now${checked ? ` · last checked ${checked}` : ''}`;
+  $('projected').innerHTML = `
+    <div class="card-head"><h2>Projected rankings</h2>
+      <p>How the committee would rank teams with every final score so far, including games from this week that are already over. Arrows compare with the ${esc(cfp ? `latest CFP ranking (${cfp.week})` : 'latest poll')}.</p>
+      <p class="live-status">${status}</p></div>
+    <table class="tbl rank poll"><colgroup><col class="c-rank" /><col class="c-move" /><col /><col class="c-rec" /><col class="c-odds" /></colgroup>
+    <thead><tr><th></th><th></th><th>Team</th><th class="num">Rec</th><th class="num" title="Chance to make the playoff">Playoff</th></tr></thead>
+    <tbody>${rows.join('')}</tbody></table>`;
+}
+
 function renderRankings() {
   const { polls, model, sim } = state;
   if (!polls.length) {
